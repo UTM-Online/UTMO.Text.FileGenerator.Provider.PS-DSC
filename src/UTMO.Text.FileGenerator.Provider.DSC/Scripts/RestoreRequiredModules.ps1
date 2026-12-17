@@ -13,6 +13,59 @@ Set-StrictMode -Version Latest
 $originalPsModulePath = [string]$env:PSModulePath
 $ModulesToBootstrap = @("PackageManagement", "PowerShellGet")
 
+function Get-ModuleManifestPath {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ModuleRoot,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ModuleName
+    )
+
+    $modulePath = Join-Path -Path $ModuleRoot -ChildPath $ModuleName
+    if (-not (Test-Path -Path $modulePath -PathType Container)) {
+        return $null
+    }
+
+    $manifestName = "$ModuleName.psd1"
+    $manifestCandidates = @()
+    $rootManifestPath = Join-Path -Path $modulePath -ChildPath $manifestName
+
+    if (Test-Path -Path $rootManifestPath -PathType Leaf) {
+        $manifestCandidates += [PSCustomObject]@{
+            Path = $rootManifestPath
+            Version = [version]'0.0'
+        }
+    }
+
+    foreach ($versionDirectory in Get-ChildItem -Path $modulePath -Directory -ErrorAction SilentlyContinue) {
+        $manifestPath = Join-Path -Path $versionDirectory.FullName -ChildPath $manifestName
+        if (-not (Test-Path -Path $manifestPath -PathType Leaf)) {
+            continue
+        }
+
+        try {
+            $parsedVersion = [version]$versionDirectory.Name
+        }
+        catch {
+            continue
+        }
+
+        $manifestCandidates += [PSCustomObject]@{
+            Path = $manifestPath
+            Version = $parsedVersion
+        }
+    }
+
+    if ($manifestCandidates.Count -eq 0) {
+        return $null
+    }
+
+    return ($manifestCandidates |
+        Sort-Object -Property Version -Descending |
+        Select-Object -First 1).Path
+}
+
 function Test-ModuleRootContainsModules {
     param(
         [Parameter(Mandatory = $true)]
@@ -23,7 +76,9 @@ function Test-ModuleRootContainsModules {
     )
 
     return (Test-Path $ModuleRoot) -and
-        (@($ModuleNames | Where-Object { -not (Test-Path (Join-Path -Path $ModuleRoot -ChildPath $_)) }).Count -eq 0)
+        (@($ModuleNames | Where-Object {
+            -not (Get-ModuleManifestPath -ModuleRoot $ModuleRoot -ModuleName $_)
+        }).Count -eq 0)
 }
 
 $systemModuleRoots = @(
@@ -63,16 +118,9 @@ function Import-PowerShellRepositoryModules {
     )
 
     foreach ($moduleName in $ModuleNames) {
-        $availableModule = Get-Module -ListAvailable -Name $moduleName -ErrorAction SilentlyContinue |
-            Where-Object {
-                $_.ModuleBase.StartsWith(
-                    [System.IO.Path]::GetFullPath($ModuleRoot),
-                    [System.StringComparison]::OrdinalIgnoreCase)
-            } |
-            Sort-Object Version -Descending |
-            Select-Object -First 1
+        $moduleManifestPath = Get-ModuleManifestPath -ModuleRoot $ModuleRoot -ModuleName $moduleName
 
-        if (-not $availableModule) {
+        if (-not $moduleManifestPath) {
             throw "Required module '$moduleName' was not found under the selected module root: $ModuleRoot"
         }
 
@@ -83,23 +131,10 @@ function Import-PowerShellRepositoryModules {
         }
 
         try {
-            Import-Module -Name $availableModule.Path -Force -ErrorAction Stop
-            Write-Output "Imported PowerShell package module '$moduleName' from $($availableModule.Path)"
-            continue
+            Import-Module -Name $moduleManifestPath -Force -ErrorAction Stop
+            Write-Output "Imported PowerShell package module '$moduleName' from $moduleManifestPath"
         }
         catch {
-            $moduleManifestPath = Join-Path -Path $availableModule.ModuleBase -ChildPath "$moduleName.psd1"
-            if (Test-Path $moduleManifestPath) {
-                try {
-                    Import-Module -Name $moduleManifestPath -Force -ErrorAction Stop
-                    Write-Output "Imported PowerShell package module '$moduleName' from $moduleManifestPath"
-                    continue
-                }
-                catch {
-                    Write-Warning "Failed to import ${moduleName} from ${moduleManifestPath}: $($_.Exception.Message)"
-                }
-            }
-
             throw "Failed to import required module '$moduleName': $($_.Exception.Message)"
         }
     }
